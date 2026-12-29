@@ -4,224 +4,212 @@ import encoding.xml
 import strings
 
 // encode encodes the given value `val` into XML document.
-//
-// Example:
-// ```v
-// import xmlencoder
-//
-// @[xml: person]
-// struct Person {
-//     id   int
-//     name struct {
-//         first string
-//         last  string
-//     }
-//     age  int
-// }
-//
-// fn main() {
-//     p := Person{
-//         id:   123
-//         name: struct {
-//             first: 'John'
-//             last:  'Doe'
-//         }
-//         age:  25
-//     }
-//     doc := xmlencoder.encode(p, pretty: true)
-//     println(doc)
-// }
-// ```
-pub fn encode[T](val T, config EncoderConfig) string {
+pub fn encode[T](val T, options EncoderOptions) string {
 	mut e := Encoder{
-		builder: strings.new_builder(1024)
-		pretty:  config.pretty
-		prefix:  config.prefix
-		indent:  config.indent
+		EncoderOptions: options
+		builder:        strings.new_builder(1024)
 	}
-	e.encode_value(val, none)
-	if e.pretty {
-		// Delete extra `\n` at end in pretty print mode
+	e.encode_value(val, none, '')
+	if e.prettify {
+		// Delete extra `\n` at end in prettify print mode
 		e.builder.go_back(1)
 	}
 	return e.str()
 }
 
 @[params]
-pub struct EncoderConfig {
+pub struct EncoderOptions {
 pub:
-	pretty bool
-	prefix string
-	indent string = '  '
+	prettify bool
+	prefix   string
+	indent   string = '  '
 }
 
 struct Encoder {
-	pretty bool
-	prefix string
-	indent string
+	EncoderOptions
 mut:
 	builder strings.Builder
 	level   int
+	// inline is set inside elements with character data, where whitespace added
+	// by prettify print mode would become a part of the data.
+	inline bool
 }
 
 fn (mut e Encoder) str() string {
 	return e.builder.str()
 }
 
-fn (mut e Encoder) encode_value[T](val T, tagname ?string) {
-	mut open_tag, mut close_tag := '', ''
-	if tagname != none {
-		open_tag = opentag(tagname)
-		close_tag = closetag(tagname)
-	} else {
-		open_tag = opentag(typeof[T]().name)
-		close_tag = closetag(typeof[T]().name)
-	}
-	line_prefix := e.make_prefix()
-	$if T is $string {
-		e.builder.write_string(line_prefix + open_tag)
-		e.builder.write_string(xml.escape_text(val))
-		e.builder.write_string(close_tag)
-	} $else $if T is $struct {
-		e.encode_struct(val, tagname)
+// encode_value writes `val` as an XML element. `parent_prefix` is the namespace prefix
+// of the struct that holds the value, or an empty string.
+fn (mut e Encoder) encode_value[T](val T, tagname ?string, parent_prefix string) {
+	// Options come first: the checks below also hold for an option of a matching type.
+	$if T is $option {
+		if val != none {
+			e.encode_value(unwrap_option(val), tagname, parent_prefix)
+		}
+		return
 	} $else $if T is $array {
+		// Every element writes its own line ending.
 		for v in val {
-			e.encode_value(v, tagname)
+			e.encode_value(v, tagname, parent_prefix)
 		}
-		if e.pretty {
-			// Delete extra `\n` after last array element in pretty print mode
-			e.builder.go_back(1)
-		}
+		return
+	} $else $if T is $struct {
+		e.encode_struct(val, tagname, parent_prefix)
 	} $else {
-		e.builder.write_string(line_prefix + open_tag)
-		e.builder.write_string(val.str())
-		e.builder.write_string(close_tag)
+		name := qualified_name(parent_prefix, tagname or { typeof[T]().name })
+		e.builder.write_string(e.make_prefix() + opentag(name))
+		e.builder.write_string(xml.escape_text(value_text(val)))
+		e.builder.write_string(closetag(name))
 	}
-	if e.pretty {
-		e.builder.write_string('\n')
-	}
+	e.end_line()
 }
 
-fn (mut e Encoder) encode_struct[T](val T, tagname ?string) {
+fn (mut e Encoder) encode_struct[T](val T, tagname ?string, parent_prefix string) {
 	line_prefix := e.make_prefix()
-	// Use the struct name as XML document name if name not set in `xml` attribute.
-	// Also makes sense for embedded structs.
+	// Use the struct name as XML element name if it is not set by the `Name` attribute.
+	// This also makes sense for embedded structs.
 	mut xml_name := T.name
-	mut xmlns_prefix := ''
-	mut xmlns_uri := ''
-	// Grab document/tag name from struct attributes.
+	mut ns_prefix := ''
+	mut ns_uri := ''
+	mut rename_how := ''
 	$for attr in T.attributes {
-		if attr.name == 'xml' && attr.has_arg {
-			xml_name = attr.arg
+		$if attr is Name {
+			if attr.name != '' {
+				xml_name = attr.name
+			}
 		}
-		if attr.name == 'xmlns' && attr.has_arg {
-			xmlns_prefix, xmlns_uri = attr.arg.split_once(',') or { '', '' }
+		$if attr is NS {
+			ns_prefix = attr.prefix
+			ns_uri = attr.uri
+		}
+		$if attr is RenameAll {
+			rename_how = attr.how
 		}
 	}
-	// The tag name from the field attribute takes precedence over
-	// the struct attribute. Override xml_name!
+	// For fields whose type is also a struct, a different name can be specified
+	// via an attribute. The tag name from the field attribute takes precedence
+	// over the struct attribute. So override xml_name here!
 	if tagname != none {
 		xml_name = tagname
 	}
-	// If structure does not have any fields it will be encoded as `<name/>`.
-	mut total_fields_nr := 0
-	mut non_attr_fields_nr := 0
+	// Start collecting attributes for XML node.
 	mut xml_attrs := []string{}
 
-	// Apply XML Namespace
-	if xmlns_prefix != '' && xmlns_uri != '' {
-		xml_name = xmlns_prefix + ':' + xml_name
-		xml_attrs << 'xmlns:' + xmlns_prefix + "='" + xmlns_uri + "'"
+	// Apply XML Namespace. The own namespace of the struct takes precedence over
+	// the namespace of the parent struct.
+	has_ns := ns_prefix != '' && ns_uri != ''
+	xml_name = qualified_name(if has_ns { ns_prefix } else { parent_prefix }, xml_name)
+	if has_ns {
+		xml_attrs << 'xmlns:' + ns_prefix + "='" + xml.escape_text(ns_uri) + "'"
 	}
-	// Traverse over struct fields to collect all fields that represents XML attrs
+
+	// Traverse over struct fields to collect their options and XML attributes.
+	mut fields := []FieldInfo{}
+	mut has_content := false
+	mut has_text := false
 	$for field in T.fields {
-		if field.attrs.len == 0 {
-			total_fields_nr++
-			non_attr_fields_nr++
-		}
-		for attr in field.attrs {
-			mut name, option := parse_attr(attr) or { continue }
-			if name == '-' {
-				continue // skip field
-			}
-			if option == 'attr' {
-				if name == '' {
-					name = field.name
+		mut info := FieldInfo{}
+		$for attr in field.attributes {
+			$if attr is Name {
+				info.name = attr.name
+			} $else $if attr is Attr {
+				info.kind = .attr
+			} $else $if attr is Text {
+				info.kind = .text
+			} $else $if attr is CDATA {
+				info.kind = .cdata
+			} $else $if attr is Comment {
+				info.kind = .comment
+			} $else {
+				if attr.name == 'skip' {
+					info.skip = true
+				} else if attr.name == 'omitempty' {
+					info.omitempty = true
 				}
-				// TODO: support option encoding
-				// mut value := ''
-				// if field.is_option {
-				// 	if val.$(field.name) != none {
-				// 		value = val.$(field.name).str()
-				// 	}
-				// } else {
-				// 	value = val.$(field.name).str()
-				// }
-				// xml_attrs << name + "='" + value + "'"
-				xml_attrs << name + "='" + val.$(field.name).str() + "'"
-				continue
 			}
-			total_fields_nr++
-			non_attr_fields_nr++
 		}
+		if info.name == '-' {
+			info.skip = true
+		} else if info.name == '' {
+			info.name = rename_field(field.name, rename_how)
+		}
+		if !info.skip {
+			value := val.$(field.name)
+			info.skip = is_none(value) || (info.omitempty && is_empty(value))
+			if !info.skip {
+				if info.kind == .attr {
+					xml_attrs << info.name + "='" + xml.escape_text(value_text(value)) + "'"
+				} else {
+					has_content = true
+					has_text = has_text || info.kind in [.text, .cdata]
+				}
+			}
+		}
+		fields << info
 	}
+	// Start building XML node.
 	e.builder.write_string(line_prefix + '<' + xml_name)
 	if xml_attrs.len > 0 {
 		e.builder.write_string(' ' + xml_attrs.join(' '))
 	}
-	if total_fields_nr > 0 && non_attr_fields_nr > 0 {
-		e.builder.write_string('>')
-	} else {
+	// We must close XML node with `/>` if struct has no fields, or all its fields
+	// are left out or written as XML attributes.
+	if !has_content {
 		e.builder.write_string('/>')
 		return
 	}
-	if e.pretty {
-		e.builder.write_string('\n')
-	}
+	e.builder.write_string('>')
+	outer_inline := e.inline
+	e.inline = outer_inline || has_text
+	e.end_line()
 	e.level++
+	mut idx := 0
 	$for field in T.fields {
-		mut skip := false
-		mut name := field.name
-		mut option := ''
-		for attr in field.attrs {
-			name, option = parse_attr(attr) or { continue }
-			if name == '-' {
-				skip = true
-			}
-			if option == 'attr' {
-				skip = true
-			}
-		}
-		if xmlns_prefix != '' && xmlns_uri != '' {
-			name = xmlns_prefix + ':' + name
-		}
-		value := val.$(field.name)
-		if !skip {
-			match option {
-				'chardata' {
-					e.builder.write_string(xml.escape_text(value.str()))
+		info := fields[idx]
+		idx++
+		if !info.skip {
+			value := val.$(field.name)
+			match info.kind {
+				.attr {}
+				.text {
+					e.builder.write_string(xml.escape_text(value_text(value)))
 				}
-				'cdata' {
-					e.builder.write_string('<![CDATA[' + value.str() + ']]>')
+				.cdata {
+					e.builder.write_string('<![CDATA[' + value_text(value) + ']]>')
 				}
-				'comment' {
-					e.builder.write_string('<!-- ' + xml.escape_text(value.str()) + ' -->')
+				.comment {
+					e.builder.write_string(e.make_prefix() + '<!-- ' +
+						xml.escape_text(value_text(value)) + ' -->')
+					e.end_line()
 				}
-				else {
-					e.encode_value(value, name)
+				.element {
+					e.encode_value(value, info.name, if has_ns { ns_prefix } else { '' })
 				}
 			}
 		}
 	}
 	e.level--
-	e.builder.write_string(line_prefix + closetag(xml_name))
+	e.builder.write_string(e.make_prefix() + closetag(xml_name))
+	e.inline = outer_inline
+}
+
+// end_line ends the current line in prettify print mode.
+fn (mut e Encoder) end_line() {
+	if e.prettify && !e.inline {
+		e.builder.write_string('\n')
+	}
 }
 
 fn (e Encoder) make_prefix() string {
-	if e.pretty {
+	if e.prettify && !e.inline {
 		return e.prefix + e.indent.repeat(e.level)
 	}
 	return ''
+}
+
+fn qualified_name(prefix string, name string) string {
+	return if prefix == '' { name } else { prefix + ':' + name }
 }
 
 fn opentag(t string) string {
@@ -232,21 +220,93 @@ fn closetag(t string) string {
 	return '</' + t + '>'
 }
 
-fn parse_attr(attr string) ?(string, string) {
-	if !attr.starts_with('xml: ') {
-		return none
+// FieldKind is the kind of XML node a struct field is written as.
+enum FieldKind {
+	element
+	attr
+	text
+	cdata
+	comment
+}
+
+// FieldInfo describes how a struct field is written.
+struct FieldInfo {
+mut:
+	name      string
+	kind      FieldKind
+	skip      bool
+	omitempty bool
+}
+
+fn unwrap_option[T](val ?T) T {
+	return val or { $zero(T) }
+}
+
+fn is_none[T](val T) bool {
+	$if T is $option {
+		return val == none
+	} $else {
+		return false
 	}
-	parts := attr.all_after('xml: ').split(',')
-	match true {
-		parts.len == 1 {
-			return parts[0], ''
+}
+
+// value_text returns the unescaped text of a value, options are unwrapped.
+fn value_text[T](val T) string {
+	$if T is $option {
+		if val == none {
+			return ''
 		}
-		parts.len == 2 {
-			return parts[0], parts[1]
-		}
-		else {
-			return none
-		}
+		return value_text(unwrap_option(val))
+	} $else {
+		return val.str()
 	}
-	return none
+}
+
+// is_empty reports whether `@[omitempty]` leaves the value out.
+fn is_empty[T](val T) bool {
+	$if T is $option {
+		if val == none {
+			return true
+		}
+		return is_empty(unwrap_option(val))
+	} $else $if T.indirections != 0 {
+		return val == unsafe { nil }
+	} $else $if T.unaliased_typ is string {
+		return val == ''
+	} $else $if T.unaliased_typ is bool {
+		return !bool(val)
+	} $else $if T.unaliased_typ is $int || T.unaliased_typ is $float {
+		return val == 0
+	} $else $if T.unaliased_typ is $array || T.unaliased_typ is $map {
+		return val.len == 0
+	} $else $if T.unaliased_typ is $enum {
+		return val == unsafe { T(0) }
+	} $else $if T.unaliased_typ is $struct {
+		return val == $zero(T)
+	} $else {
+		return false
+	}
+}
+
+// rename_field converts a snake_case field name for the `RenameAll` attribute.
+fn rename_field(name string, how string) string {
+	return match how {
+		'camelCase' { camel_case(name, false) }
+		'PascalCase' { camel_case(name, true) }
+		else { name }
+	}
+}
+
+fn camel_case(name string, upper_first bool) string {
+	mut out := []u8{cap: name.len}
+	mut upper := upper_first
+	for c in name {
+		if c == `_` {
+			upper = upper_first || out.len > 0
+			continue
+		}
+		out << if upper && c >= `a` && c <= `z` { c - 32 } else { c }
+		upper = false
+	}
+	return out.bytestr()
 }

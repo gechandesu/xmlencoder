@@ -1,6 +1,6 @@
 import xmlencoder
 
-@[xml: person]
+@[xmlencoder.Name: 'person']
 struct Person {
 	id   int
 	name struct {
@@ -19,5 +19,5 @@ fn main() {
 		}
 		age:  25
 	}
-	println(xmlencoder.encode(p, pretty: true))
+	println(xmlencoder.encode(p, prettify: true))
 }
