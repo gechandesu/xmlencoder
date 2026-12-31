@@ -98,10 +98,11 @@ fn (mut e Encoder) encode_struct[T](val T, tagname ?string, parent_prefix string
 
 	// Apply XML Namespace. The own namespace of the struct takes precedence over
 	// the namespace of the parent struct.
-	has_ns := ns_prefix != '' && ns_uri != ''
+	has_ns := ns_uri != '' // empty namespace prefix is allowed
 	xml_name = qualified_name(if has_ns { ns_prefix } else { parent_prefix }, xml_name)
 	if has_ns {
-		xml_attrs << 'xmlns:' + ns_prefix + "='" + xml.escape_text(ns_uri) + "'"
+		ns_uri_attr_prefix := if ns_prefix != '' { ':' + ns_prefix } else { '' }
+		xml_attrs << 'xmlns' + ns_uri_attr_prefix + "='" + xml.escape_text(ns_uri) + "'"
 	}
 
 	// Traverse over struct fields to collect their options and XML attributes.

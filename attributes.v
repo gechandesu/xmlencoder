@@ -10,7 +10,7 @@ pub:
 
 // NS sets the XML namespace of a struct:
 // `@[xmlencoder.NS('prefix', 'https://example.com/xmlns')]`.
-// It is ignored if the prefix or the URI is empty. The URI is not validated.
+// Empty namespace prefix is allowed. The URI is not validated.
 @[attribute: 'struct']
 pub struct NS {
 pub:

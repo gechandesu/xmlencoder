@@ -221,6 +221,19 @@ fn test_encode_xmlns() {
 		</meta:metadata>".trim_indent()
 }
 
+@[xml.Name: 'metadata']
+@[xml.NS('', 'https://example.com/xmlns/meta')]
+struct MetadataEmptyPrefix {
+	key string
+}
+
+fn test_encode_xmlns_empty_prefix() {
+	assert xml.encode(MetadataEmptyPrefix{'foobar'}, prettify: true) == "
+		<metadata xmlns='https://example.com/xmlns/meta'>
+		  <key>foobar</key>
+		</metadata>".trim_indent()
+}
+
 @[xml.Name: 'user']
 struct User {
 	first_name      string @[xml.Name: 'firstName']
